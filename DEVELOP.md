@@ -32,5 +32,7 @@ Review and commit the workflow changes together with the generated lockfile.
 Do not edit the lockfile by hand. Dependabot updates the corresponding lockfile
 entries when it updates action versions in onboarded workflows.
 
-Keep the PyPI publish action's SHA reference: it also uses the reference to
-select its Docker image. `--no-narrow` preserves this reference.
+Use major version references in workflow files where the action provides them.
+`pypa/cibuildwheel` does not provide a major-only ref, so keep its full version.
+`--no-narrow` keeps those references instead of rewriting them to full version tags; the lockfile pins the exact
+commits.

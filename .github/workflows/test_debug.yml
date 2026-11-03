@@ -11,9 +11,9 @@ jobs:
       PYTHON_VERSION: 3.14.6
     steps:
       - name: Checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@v7
 
-      - uses: actions/cache@v6.1.0
+      - uses: actions/cache@v6
         with:
           path: /opt/python-debug
           key: python-debug-${{ runner.os }}-${{ env.PYTHON_VERSION }}
