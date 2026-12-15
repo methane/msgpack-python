@@ -146,16 +146,81 @@ def test_stream_splits_and_file_reader():
     assert list(stream) == [value, value]
 
 
-def test_native_one_shot_dispatch(monkeypatch):
-    class Unused:
-        def __init__(self, *_args, **_kwargs):
-            pytest.fail("default builtin decoding fell back to the Python stream")
+def test_backend_does_not_use_python_codec(monkeypatch):
+    def unused(*args, **kwargs):
+        pytest.fail("native codec delegated to fallback.py")
 
-    monkeypatch.setattr(rust, "Unpacker", Unused)
+    for cls, method in ((fallback.Packer, "pack"), (fallback.Unpacker, "unpack")):
+        monkeypatch.setattr(cls, method, unused)
+    monkeypatch.setattr(fallback, "unpackb", unused)
+    assert rust.Packer.__module__ == "msgpack._rmsgpack"
+    assert rust.Unpacker.__module__ == "msgpack._rmsgpack"
+    assert not issubclass(rust.Packer, fallback.Packer)
+    assert not issubclass(rust.Unpacker, fallback.Unpacker)
     value = {"x": [None, 2**64 - 1, -3, b"x", 0.75, "◆", {"dupe": True}]}
     assert rust.unpackb(_pack(rust, value)) == value
     assert rust.unpackb(_pack(rust, value), use_list=True) == value
     assert rust.unpackb(b"\xc0") is None
+
+
+def test_native_hooks_reject_reentry_and_resume():
+    value = ExtType(9, b"payload")
+
+    def hook(code, body):
+        with pytest.raises(RuntimeError, match="borrow"):
+            unpacker.feed(b"\x2a")
+        with pytest.raises(RuntimeError, match="borrow"):
+            unpacker.unpack()
+        return ExtType(code, body)
+
+    unpacker = rust.Unpacker(ext_hook=hook)
+    unpacker.feed(_pack(rust, value) + b"\x2a")
+    assert unpacker.unpack() == value
+    assert unpacker.unpack() == 42
+
+    def default(_):
+        with pytest.raises(RuntimeError, match="borrow"):
+            packer.pack(42)
+        return "converted"
+
+    packer = rust.Packer(default=default)
+    assert rust.unpackb(packer.pack(object())) == "converted"
+
+
+def test_native_input_and_output_views_own_their_bytes():
+    data = bytearray(b"\x91\x2a")
+    unpacker = rust.Unpacker()
+    unpacker.feed(data)
+    data[:] = b"new and different"
+    assert unpacker.unpack() == [42]
+
+    packer = rust.Packer(autoreset=False)
+    packer.pack(42)
+    view = packer.getbuffer()
+    packer.reset()
+    packer.pack(1)
+    assert bytes(view) == b"\x2a"
+    assert packer.bytes() == b"\x01"
+
+
+def test_native_packer_reinit_and_pairs():
+    packer = rust.Packer(autoreset=False)
+    packer.pack("discarded on explicit reinitialization")
+    packer.__init__(autoreset=True)
+    assert packer.bytes() == b""
+    assert rust.unpackb(packer.pack_map_pairs([["x", 1], ["y", 2]])) == {"x": 1, "y": 2}
+
+
+def test_native_timestamp_wire_codec(monkeypatch):
+    def unused(*args, **kwargs):
+        pytest.fail("native timestamp codec delegated wire handling to Python")
+
+    monkeypatch.setattr(Timestamp, "from_bytes", unused)
+    monkeypatch.setattr(Timestamp, "to_bytes", unused)
+    for ts in (Timestamp(1), Timestamp(2, 3), Timestamp(-1, 999_999_999)):
+        data = _pack(rust, ts)
+        assert rust.unpackb(data) == ts
+        assert rust.unpackb(data, timestamp=2) == ts.to_unix_nano()
 
 
 def test_options_and_extra_data():
@@ -197,7 +262,6 @@ def test_offset_survives_prefix_compaction():
     assert decoder.unpack() == ["前", "置", "き"]
     with pytest.raises(OutOfData):
         decoder.unpack()
-    assert decoder._stream.offset > 0
     with pytest.raises(ValueError, match="Cannot switch"):
         decoder.read_bytes(1)
     decoder.feed(second[5:])
@@ -241,7 +305,8 @@ def test_reinit_drops_partial_native_state():
     unpacker.feed(_pack(rust, [1, "pending"])[:-1])
     with pytest.raises(OutOfData):
         unpacker.unpack()
-    assert unpacker._stream.started
+    with pytest.raises(ValueError, match="Cannot switch"):
+        unpacker.read_bytes(1)
     unpacker.__init__()
     unpacker.feed(_pack(rust, {"new": None}))
     assert unpacker.unpack() == {"new": None}

@@ -1,5 +1,9 @@
 //! Experimental MessagePack wire codec for the existing Python API.
-mod stream;
+mod decoder;
+mod packer;
+mod timestamp;
+
+const MAX_DEPTH: usize = 1024;
 
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
@@ -86,31 +90,6 @@ fn parse(src: &[u8]) -> Result<(usize, Header), ReadError> {
     })
 }
 
-// kind follows the private protocol in fallback.py. A negative size means
-// the caller must reserve that many bytes and retry at its current cursor.
-#[pyfunction]
-fn read_token(py: Python<'_>, data: &[u8]) -> PyResult<(isize, u8, u32, Py<PyAny>)> {
-    use Header::*;
-    let (size, header) = match parse(data) {
-        Ok(result) => result,
-        Err(ReadError::Need(n)) => return Ok((-(n as isize), 0, 0, py.None())),
-        Err(ReadError::Reserved) => return Err(PyValueError::new_err("Unknown header: 0xc1")),
-    };
-    let result = match header {
-        Nil => (0, 0, py.None()),
-        Bool(v) => (0, 0, v.into_pyobject(py)?.to_owned().into_any().unbind()),
-        Unsigned(v) => (0, 0, v.into_pyobject(py)?.into_any().unbind()),
-        Signed(v) => (0, 0, v.into_pyobject(py)?.into_any().unbind()),
-        Float(v) => (0, 0, v.into_pyobject(py)?.into_any().unbind()),
-        Array(n) => (1, n, py.None()),
-        Map(n) => (2, n, py.None()),
-        Str(n) => (3, n, py.None()),
-        Bin(n) => (4, n, py.None()),
-        Ext(n, c) => (5, n, c.into_pyobject(py)?.into_any().unbind()),
-    };
-    Ok((size as isize, result.0, result.1, result.2))
-}
-
 fn write_number(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
     out.push(tag);
     out.extend_from_slice(bytes);
@@ -177,22 +156,6 @@ fn header(out: &mut Vec<u8>, kind: u8, n: u32, modern: bool, code: i8) {
         }
         _ => unreachable!("validated header kind"),
     }
-}
-
-#[pyfunction]
-fn write_header(
-    py: Python<'_>,
-    kind: u8,
-    n: u32,
-    modern: bool,
-    code: i8,
-) -> PyResult<Bound<'_, PyBytes>> {
-    if !(1..=5).contains(&kind) {
-        return Err(PyValueError::new_err("invalid MessagePack header kind"));
-    }
-    let mut out = Vec::with_capacity(6);
-    header(&mut out, kind, n, modern, code);
-    Ok(PyBytes::new(py, &out))
 }
 
 #[derive(Clone, Copy)]
@@ -282,128 +245,10 @@ fn checked_len(n: usize) -> PyResult<u32> {
         .map_err(|_| PyValueError::new_err("MessagePack item is too large"))
 }
 
-#[pyfunction]
-fn pack_builtin<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    modern: bool,
-    single: bool,
-    strict: bool,
-    strict_unicode: bool,
-    depth: u16,
-) -> PyResult<Option<Bound<'py, PyBytes>>> {
-    let mut out = Vec::new();
-    let opts = Options {
-        modern,
-        single,
-        strict,
-        strict_unicode,
-    };
-    if opts.encode(&mut out, obj, depth)? {
-        Ok(Some(PyBytes::new(py, &out)))
-    } else {
-        Ok(None)
-    }
-}
-
-// One-shot default decoding. Asking the existing API layer to finish
-// unsupported options/errors keeps its exception classes and hooks intact.
-fn decode_builtin<'py>(
-    py: Python<'py>,
-    src: &mut &'_ [u8],
-    depth: u8,
-    key: bool,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    use Header::*;
-    if depth >= 128 {
-        return Ok(None);
-    }
-    let Ok((width, marker)) = parse(src) else {
-        return Ok(None);
-    };
-    *src = &src[width..];
-    if key && !matches!(marker, Str(_) | Bin(_)) {
-        return Ok(None);
-    }
-    let value = match marker {
-        Nil => py.None().into_bound(py),
-        Bool(v) => v.into_pyobject(py)?.to_owned().into_any(),
-        Unsigned(v) => v.into_pyobject(py)?.into_any(),
-        Signed(v) => v.into_pyobject(py)?.into_any(),
-        Float(v) => v.into_pyobject(py)?.into_any(),
-        Str(n) | Bin(n) => {
-            let Some((data, rest)) = src.split_at_checked(n as usize) else {
-                return Ok(None);
-            };
-            *src = rest;
-            if matches!(marker, Bin(_)) {
-                PyBytes::new(py, data).into_any()
-            } else {
-                let Ok(text) = std::str::from_utf8(data) else {
-                    return Ok(None);
-                };
-                if key {
-                    PyString::intern(py, text).into_any()
-                } else {
-                    PyString::new(py, text).into_any()
-                }
-            }
-        }
-        Array(n) => {
-            if n as usize > src.len() {
-                return Ok(None);
-            }
-            let list = PyList::empty(py);
-            for _ in 0..n {
-                let Some(item) = decode_builtin(py, src, depth + 1, false)? else {
-                    return Ok(None);
-                };
-                list.append(item)?;
-            }
-            list.into_any()
-        }
-        Map(n) => {
-            if n as usize > src.len() / 2 {
-                return Ok(None);
-            }
-            let dict = PyDict::new(py);
-            for _ in 0..n {
-                let Some(key) = decode_builtin(py, src, depth + 1, true)? else {
-                    return Ok(None);
-                };
-                let Some(value) = decode_builtin(py, src, depth + 1, false)? else {
-                    return Ok(None);
-                };
-                dict.set_item(key, value)?;
-            }
-            dict.into_any()
-        }
-        Ext(..) => return Ok(None),
-    };
-    Ok(Some(value))
-}
-
-#[pyfunction]
-fn unpack_builtin<'py>(
-    py: Python<'py>,
-    mut src: &'py [u8],
-) -> PyResult<Option<(Bound<'py, PyAny>,)>> {
-    let result = decode_builtin(py, &mut src, 0, false)?;
-    Ok(if src.is_empty() {
-        result.map(|value| (value,))
-    } else {
-        None
-    })
-}
-
 #[pymodule(gil_used = true)]
 fn _rmsgpack(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(read_token, m)?)?;
-    m.add_function(wrap_pyfunction!(write_header, m)?)?;
-    m.add_function(wrap_pyfunction!(pack_builtin, m)?)?;
-    m.add_function(wrap_pyfunction!(unpack_builtin, m)?)?;
-    m.add_class::<stream::StreamState>()?;
-    m.add("StreamFormatError", m.py().get_type::<stream::StreamFormatError>())?;
-    m.add("StreamStackError", m.py().get_type::<stream::StreamStackError>())?;
+    m.add_class::<packer::Packer>()?;
+    m.add_class::<decoder::Unpacker>()?;
+    m.add_function(wrap_pyfunction!(decoder::unpackb, m)?)?;
     Ok(())
 }

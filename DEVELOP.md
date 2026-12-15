@@ -51,31 +51,29 @@ extension is missing. `MSGPACK_PUREPYTHON` takes precedence. The prototype can
 run from a clean checkout without building the Cython extension. To compare
 with Cython after building it, run `python -m benchmark.rust_prototype`.
 
-Rust handles wire headers and primitive encodings. Exact builtins have a native
-packing path, and common one-shot inputs decode natively with omitted or
-explicitly supported default arguments. For regular streaming, Rust saves the
-cursor relative to the object and an iterative stack of owned partial
-containers. Only immutable input windows cross the language boundary;
-there is no retained reference into the streaming input buffer. The input
-window size is not an object-size threshold.
+The opt-in backend exposes native PyO3 `Packer`, `Unpacker`, and `unpackb`.
+The Python module only re-exports them; it does not inherit from or delegate to
+the pure-Python codec. Hooks, exception and extension value types, and the
+standard Python datetime/Unicode APIs remain available.
 
-The one-shot and streaming input APIs count buffer size in bytes, independent
-of shape. They accept C-contiguous one-byte buffers as flat bytes, copy
-strided inputs in C order, and reject Fortran-only contiguous views rather
-than silently reordering them. To select physical order for a Fortran view,
-pass `view.tobytes(order="A")` explicitly.
-
-For hooks and non-default decoding options, Rust scans to the end of the
-current object without invoking Python hooks. The Python API layer then
-decodes that complete object once. Hooks therefore run later than in the
-Cython streaming implementation, and they do not re-run on a successful
-resume. Built-in extension types use that same complete-object path.
+The streaming decoder owns its byte buffer and saves a cursor relative to the
+current object plus an iterative stack of owned partial results. There are no
+borrowed input slices in the saved state. A single object is decoded across
+feeds without restarting at its first byte. When callbacks or custom Unicode
+error handling are configured, Rust first scans the object without running
+them. It then decodes the complete object in Rust and invokes each callback
+once. A completed object is consumed even if a callback fails. This differs
+from Cython, which can call a hook before the outer object has arrived.
 Unfinished input counts toward the buffer limit until the object completes,
 and `tell()` reports completed operations, not partially staged progress.
-`skip` and the header-only methods still use the Python path.
 
-This is not yet a drop-in release backend. It does not implement the Cython
-Packer's buffer protocol or `buf_size` allocation hint and has no release
-wheel integration. It is not tested on free-threaded CPython, PyPy, macOS,
-or Windows. The existing Cython-specific allocation and
-partial-state-ownership tests do not apply to this backend.
+The input APIs count buffer size in bytes, independent of shape. They accept
+C-contiguous one-byte buffers as flat bytes, copy strided inputs in C order,
+and reject Fortran-only contiguous views rather than silently reordering them.
+To select physical order for a Fortran view, pass `view.tobytes(order="A")`
+explicitly. The `Packer.getbuffer()` view is an immutable snapshot, not a
+live export of the packer's internal buffer.
+
+This is not yet a drop-in release backend. It has no release wheel integration
+and has not been tested on free-threaded CPython, PyPy, macOS, or Windows.
+The Cython-specific allocation and partial-state-ownership tests do not apply.
