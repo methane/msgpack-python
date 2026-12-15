@@ -1,9 +1,18 @@
 """Opt-in Rust wire codec with the existing Python stream and hook machinery."""
 
+import sys
 from functools import wraps
 
 from . import fallback as _py
-from ._rmsgpack import pack_builtin, read_token, unpack_builtin, unpack_prefix, write_header
+from ._rmsgpack import (
+    StreamFormatError,
+    StreamStackError,
+    StreamState,
+    pack_builtin,
+    read_token,
+    unpack_builtin,
+    write_header,
+)
 
 
 class Packer(_py.Packer):
@@ -84,34 +93,128 @@ class Unpacker(_py.Unpacker):
     @_not_reentrant
     def __init__(self, file_like=None, **kwargs):
         super().__init__(file_like, **kwargs)
-        self._fast_stream = not (kwargs.keys() - {"read_size"})
         self._python_parse = False
+        self._need = 1
+        limits = (
+            self._max_str_len,
+            self._max_bin_len,
+            self._max_array_len,
+            self._max_map_len,
+            self._max_ext_len,
+        )
+        default_conversion = (
+            self._use_list is True
+            and not self._raw
+            and self._strict_map_key
+            and type(self._timestamp) is int
+            and self._timestamp == 0
+            and self._list_hook is None
+            and self._object_hook is None
+            and self._object_pairs_hook is None
+            and self._ext_hook is _py.ExtType
+            and type(self._unicode_errors) is str
+            and self._unicode_errors == "strict"
+        )
+        if all(type(n) is int and -sys.maxsize - 1 <= n <= sys.maxsize for n in limits):
+            self._stream = StreamState(not default_conversion, limits)
+        else:
+            self._stream = None
+
     feed = _not_reentrant(_py.Unpacker.feed)
     unpack = _not_reentrant(_py.Unpacker.unpack)
     __next__ = next = _not_reentrant(_py.Unpacker.__next__)
     skip = _not_reentrant(_py.Unpacker.skip)
-    read_bytes = _not_reentrant(_py.Unpacker.read_bytes)
     read_map_header = _not_reentrant(_py.Unpacker.read_map_header)
     read_array_header = _not_reentrant(_py.Unpacker.read_array_header)
 
+    @_not_reentrant
+    def read_bytes(self, n):
+        if self._stream is not None and self._stream.started:
+            raise ValueError("Cannot switch unpacking methods while an object is incomplete")
+        return super().read_bytes(n)
+
     def _unpack(self, execute=_py.EX_CONSTRUCT):
-        if not self._fast_stream or self._python_parse or execute != _py.EX_CONSTRUCT:
+        if self._stream is None or self._python_parse:
             return super()._unpack(execute)
-        self._reserve(1)
-        i = self._buff_i
-        # Bound copying per object. Never borrow a mutable bytearray while
-        # building objects that may trigger the Python allocator or GC.
-        sample = bytes(memoryview(self._buffer)[i : i + 16 * 1024])
-        result = unpack_prefix(sample)
-        if result is not None:
-            used, value = result
-            self._buff_i += used
-            return value
-        self._python_parse = True
-        try:
+        if execute != _py.EX_CONSTRUCT:
+            if self._stream.started:
+                raise ValueError("Cannot switch unpacking methods while an object is incomplete")
             return super()._unpack(execute)
-        finally:
-            self._python_parse = False
+
+        # _buff_i remains at this object's start. _reserve may compact the
+        # bytearray, but the native cursor is relative to the object, not it.
+        while True:
+            offset = self._stream.offset
+            self._reserve(offset + self._need)
+            start = self._buff_i + offset
+            end = start + max(16 * 1024, self._need)
+            # Only an immutable bytes window crosses into Rust. Reserve,
+            # feed and bytearray compaction never invalidate Rust state.
+            sample = bytes(memoryview(self._buffer)[start:end])
+            try:
+                used, need, constructed, result = self._stream.advance(sample)
+            except StreamFormatError as exc:
+                self._stream_failed()
+                raise _py.FormatError(str(exc)) from None
+            except StreamStackError as exc:
+                self._stream_failed()
+                raise _py.StackError(str(exc)) from None
+            except Exception:
+                self._stream_failed()
+                raise
+            if not used:
+                self._need = need
+                continue
+            self._need = 1
+            if constructed:
+                self._buff_i += used
+                return result
+            # The whole object has arrived. Invoke hooks exactly once without
+            # resetting Python's cursor between a scan and a callback.
+            end = self._buff_i + used
+            self._python_parse = True
+            try:
+                return super()._unpack(execute)
+            except BaseException:
+                # Don't restart a complete item whose hook already ran.
+                self._buff_i = end
+                self._consume()
+                raise
+            finally:
+                self._python_parse = False
+
+    def _reserve(self, n, raise_outofdata=True):
+        if self._feeding:
+            return super()._reserve(n, raise_outofdata)
+        buffer = self._buffer
+        if len(buffer) - self._buff_i >= n:
+            return
+        if self._buf_checkpoint:
+            del buffer[: self._buf_checkpoint]
+            self._buff_i -= self._buf_checkpoint
+            self._buf_checkpoint = 0
+        target = self._buff_i + n
+        if target > self._max_buffer_size:
+            raise _py.BufferFull
+        while len(buffer) < target:
+            capacity = self._max_buffer_size - len(buffer)
+            request = min(max(self._read_size, target - len(buffer)), capacity)
+            data = self.file_like.read(request)
+            if not isinstance(data, bytes):
+                raise TypeError("file_like.read() must return bytes")
+            if not data:
+                if raise_outofdata:
+                    self._buff_i = self._buf_checkpoint
+                    raise _py.OutOfData
+                break
+            if len(data) > capacity:
+                raise _py.BufferFull
+            buffer.extend(data)
+
+    def _stream_failed(self):
+        self._need = 1
+        self._buff_i += self._stream.error_offset
+        self._consume()
 
     def _read_header(self):
         self._reserve(1)
@@ -150,9 +253,24 @@ class Unpacker(_py.Unpacker):
         return bytes(super()._get_extradata())
 
 
+_NATIVE_DEFAULTS = {
+    "use_list": True,
+    "raw": False,
+    "strict_map_key": True,
+    "object_hook": None,
+    "object_pairs_hook": None,
+    "list_hook": None,
+    "ext_hook": _py.ExtType,
+    "unicode_errors": None,
+}
+
+
 def unpackb(packed, **kwargs):
     """Decode one object with the Rust token parser; see msgpack.unpackb."""
-    if not kwargs and type(packed) is bytes:
+    if type(packed) is bytes and all(
+        name in _NATIVE_DEFAULTS and value is _NATIVE_DEFAULTS[name]
+        for name, value in kwargs.items()
+    ):
         result = unpack_builtin(packed)
         if result is not None:
             return result[0]
@@ -166,7 +284,7 @@ def unpackb(packed, **kwargs):
         packed = view.tobytes() if view.ndim != 1 else view
         unpacker = Unpacker(None, max_buffer_size=size, **kwargs)
         unpacker.feed(packed)
-        unpacker._fast_stream = False
+        unpacker._stream = None
     finally:
         view.release()
     try:

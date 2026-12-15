@@ -76,6 +76,7 @@ def test_native_one_shot_dispatch(monkeypatch):
     monkeypatch.setattr(rust, "Unpacker", Unused)
     value = {"x": [None, 2**64 - 1, -3, b"x", 0.75, "◆", {"dupe": True}]}
     assert rust.unpackb(_pack(rust, value)) == value
+    assert rust.unpackb(_pack(rust, value), use_list=True) == value
     assert rust.unpackb(b"\xc0") is None
 
 
@@ -89,3 +90,107 @@ def test_options_and_extra_data():
     text = "\ud800"
     encoded = _pack(rust, text, unicode_errors="surrogatepass")
     assert rust.unpackb(encoded, unicode_errors="surrogatepass") == text
+
+
+@pytest.mark.parametrize("chunk_size", [1, 127, 16384, 65536])
+def test_stream_resumes_beyond_window(chunk_size):
+    item = {"array": list(range(17_000)), "blob": b"z" * 35_000, "text": "界" * 7000}
+    data = _pack(rust, item)
+    unpacker = rust.Unpacker()
+    baseline = rust.Unpacker()
+    baseline.feed(data)
+    assert baseline.unpack() == item
+    for start in range(0, len(data), chunk_size):
+        chunk = data[start : start + chunk_size]
+        unpacker.feed(chunk)
+        if start + len(chunk) < len(data):
+            with pytest.raises(OutOfData):
+                unpacker.unpack()
+    assert unpacker.unpack() == item
+    assert unpacker.tell() == baseline.tell() == len(data)
+    assert list(rust.Unpacker(io.BytesIO(data), read_size=113)) == [item]
+
+
+def test_offset_survives_prefix_compaction():
+    first = _pack(rust, ["前", "置", "き"])
+    second = _pack(rust, [42, "long text", {"end": True}])
+    decoder = rust.Unpacker()
+    decoder.feed(first + second[:5])
+    assert decoder.unpack() == ["前", "置", "き"]
+    with pytest.raises(OutOfData):
+        decoder.unpack()
+    assert decoder._stream.offset > 0
+    with pytest.raises(ValueError, match="Cannot switch"):
+        decoder.read_bytes(1)
+    decoder.feed(second[5:])
+    assert decoder.unpack() == [42, "long text", {"end": True}]
+    assert decoder.tell() == len(first + second)
+
+
+@pytest.mark.parametrize("feed_one_byte", [False, True])
+def test_stream_callbacks_once(feed_one_byte):
+    seen = []
+    item = [ExtType(7, b"sample"), {"x": [1, 2]}, ExtType(8, b"after")]
+    data = _pack(rust, item)
+
+    def ext_hook(code, body):
+        seen.append(("ext", code))
+        return ExtType(code, body)
+
+    def object_hook(obj):
+        seen.append(("map", tuple(obj)))
+        return obj
+
+    if feed_one_byte:
+        unpacker = rust.Unpacker(ext_hook=ext_hook, object_hook=object_hook)
+        for byte in data[:-1]:
+            unpacker.feed(bytes([byte]))
+            with pytest.raises(OutOfData):
+                unpacker.unpack()
+        assert seen == []
+        unpacker.feed(data[-1:])
+    else:
+        unpacker = rust.Unpacker(
+            io.BytesIO(data), read_size=1, ext_hook=ext_hook, object_hook=object_hook
+        )
+    assert unpacker.unpack() == item
+    assert seen == [("ext", 7), ("map", ("x",)), ("ext", 8)]
+    assert unpacker.tell() == len(data)
+
+
+def test_reinit_drops_partial_native_state():
+    unpacker = rust.Unpacker()
+    unpacker.feed(_pack(rust, [1, "pending"])[:-1])
+    with pytest.raises(OutOfData):
+        unpacker.unpack()
+    assert unpacker._stream.started
+    unpacker.__init__()
+    unpacker.feed(_pack(rust, {"new": None}))
+    assert unpacker.unpack() == {"new": None}
+
+
+def test_stream_file_read_does_not_exceed_buffer_limit():
+    data = _pack(rust, b"a" * 65)
+    reader = io.BytesIO(data * 2)
+    unpacker = rust.Unpacker(reader, max_buffer_size=len(data), read_size=7)
+    assert unpacker.unpack() == b"a" * 65
+    assert reader.tell() == len(data)
+    assert unpacker.unpack() == b"a" * 65
+    assert unpacker.tell() == len(data) * 2
+
+
+def test_failed_hook_does_not_replay_complete_item():
+    calls = []
+
+    def ext_hook(code, body):
+        calls.append((code, body))
+        raise RuntimeError("application callback failed")
+
+    decoder = rust.Unpacker(ext_hook=ext_hook)
+    first = _pack(rust, [ExtType(5, b"payload"), 2])
+    decoder.feed(first + _pack(rust, "next item"))
+    with pytest.raises(RuntimeError, match="application callback failed"):
+        decoder.unpack()
+    assert decoder.tell() == len(first)
+    assert decoder.unpack() == "next item"
+    assert calls == [(5, b"payload")]

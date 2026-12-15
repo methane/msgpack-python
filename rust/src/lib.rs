@@ -1,4 +1,6 @@
 //! Experimental MessagePack wire codec for the existing Python API.
+mod stream;
+
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -394,22 +396,14 @@ fn unpack_builtin<'py>(
     })
 }
 
-#[pyfunction]
-fn unpack_prefix<'py>(
-    py: Python<'py>,
-    src: &'py [u8],
-) -> PyResult<Option<(usize, Bound<'py, PyAny>)>> {
-    let mut remaining = src;
-    let value = decode_builtin(py, &mut remaining, 0, false)?;
-    Ok(value.map(|value| (src.len() - remaining.len(), value)))
-}
-
 #[pymodule(gil_used = true)]
 fn _rmsgpack(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_token, m)?)?;
     m.add_function(wrap_pyfunction!(write_header, m)?)?;
     m.add_function(wrap_pyfunction!(pack_builtin, m)?)?;
     m.add_function(wrap_pyfunction!(unpack_builtin, m)?)?;
-    m.add_function(wrap_pyfunction!(unpack_prefix, m)?)?;
+    m.add_class::<stream::StreamState>()?;
+    m.add("StreamFormatError", m.py().get_type::<stream::StreamFormatError>())?;
+    m.add("StreamStackError", m.py().get_type::<stream::StreamStackError>())?;
     Ok(())
 }

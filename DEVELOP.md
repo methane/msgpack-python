@@ -51,16 +51,25 @@ extension is missing. `MSGPACK_PUREPYTHON` takes precedence. The prototype can
 run from a clean checkout without building the Cython extension. To compare
 with Cython after building it, run `python -m benchmark.rust_prototype`.
 
-Rust handles the wire headers and primitive encodings. Exact builtins have a
-native packing path, and default `unpackb(bytes)` builds common Python values
-without the Python streaming layer. Default streaming can decode one fully
-buffered object natively from a bounded 16 KiB snapshot. Stream buffering,
-partial reads, hooks, non-default options and exceptional cases still use
-Python orchestration around the Rust wire parser. There is no Cython backend call in this mode.
+Rust handles wire headers and primitive encodings. Exact builtins have a native
+packing path, and common one-shot inputs decode natively with omitted or
+explicitly supported default arguments. For regular streaming, Rust saves the
+cursor relative to the object and an iterative stack of owned partial
+containers. Only immutable input windows cross the language boundary;
+there is no retained reference into the streaming input buffer. The input
+window size is not an object-size threshold.
 
-This is not yet a drop-in release backend. It has the Python fallback's
-streaming rollback semantics (including hooks on retried partial objects),
-does not implement the Cython Packer's buffer protocol or `buf_size` allocation
-hint, and has no release wheel integration. It is not tested on free-threaded
-CPython, PyPy, macOS, or Windows. The existing Cython-specific allocation and
+For hooks and non-default decoding options, Rust scans to the end of the
+current object without invoking Python hooks. The Python API layer then
+decodes that complete object once. Hooks therefore run later than in the
+Cython streaming implementation, and they do not re-run on a successful
+resume. Built-in extension types use that same complete-object path.
+Unfinished input counts toward the buffer limit until the object completes,
+and `tell()` reports completed operations, not partially staged progress.
+`skip` and the header-only methods still use the Python path.
+
+This is not yet a drop-in release backend. It does not implement the Cython
+Packer's buffer protocol or `buf_size` allocation hint and has no release
+wheel integration. It is not tested on free-threaded CPython, PyPy, macOS,
+or Windows. The existing Cython-specific allocation and
 partial-state-ownership tests do not apply to this backend.
