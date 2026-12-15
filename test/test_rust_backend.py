@@ -9,6 +9,41 @@ from msgpack import BufferFull, ExtraData, ExtType, OutOfData, Timestamp, fallba
 rust = pytest.importorskip("msgpack._rust")
 
 
+def test_feed_exact_bytes_limit_and_resume():
+    stream = rust.Unpacker(max_buffer_size=4)
+    stream.feed(b"\x02\x92\x01")
+    assert stream.unpack() == 2
+    with pytest.raises(OutOfData):
+        stream.unpack()
+    with pytest.raises(BufferFull):
+        stream.feed(b"\x02\x03\x04")
+    assert stream.tell() == 1
+    stream.feed(b"\x02\x03")
+    assert stream.unpack() == [1, 2]
+    assert stream.unpack() == 3
+    assert stream.tell() == 5
+
+
+def test_feed_bytes_subclass_uses_buffer_size():
+    class Payload(bytes):
+        def __len__(self):
+            raise AssertionError("feed should use the actual buffer size")
+
+    stream = rust.Unpacker(max_buffer_size=1)
+    with pytest.raises(BufferFull):
+        stream.feed(Payload(b"\x2a\x2b"))
+    stream.feed(Payload(b"\x2a"))
+    assert stream.unpack() == 42
+
+
+def test_unpack_zero_dimensional_buffer():
+    with memoryview(b"\x2a").cast("B", shape=[]) as view:
+        assert rust.unpackb(view) == 42
+        stream = rust.Unpacker(max_buffer_size=1)
+        stream.feed(view)
+        assert stream.unpack() == 42
+
+
 def test_unpack_buffer_multidimensional_and_strided():
     wire = bytearray(b"\x93\x01\x02\x03")
     with memoryview(wire).cast("B", shape=[2, 2]) as view:

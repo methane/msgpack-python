@@ -130,12 +130,15 @@ class Unpacker(_py.Unpacker):
     @_not_reentrant
     def feed(self, next_bytes):
         assert self._feeding
+        if type(next_bytes) is bytes:
+            self._append_input(next_bytes, len(next_bytes))
+            return
         with memoryview(next_bytes) as view:
             _check_input_view(view)
-            self._feed_view(view)
+            self._append_input(view, view.nbytes, not view.c_contiguous)
 
-    def _feed_view(self, view):
-        if len(self._buffer) - self._buff_i + view.nbytes > self._max_buffer_size:
+    def _append_input(self, data, size, copy=False):
+        if len(self._buffer) - self._buff_i + size > self._max_buffer_size:
             raise _py.BufferFull
         if self._buf_checkpoint > 0:
             del self._buffer[: self._buf_checkpoint]
@@ -143,7 +146,7 @@ class Unpacker(_py.Unpacker):
             self._buf_checkpoint = 0
         # extend reads a C-contiguous view as a flat byte buffer, regardless
         # of its shape. Keep explicit C-order copying for strided input.
-        self._buffer.extend(view if view.c_contiguous else view.tobytes())
+        self._buffer.extend(data.tobytes() if copy else data)
 
     unpack = _not_reentrant(_py.Unpacker.unpack)
     __next__ = next = _not_reentrant(_py.Unpacker.__next__)
@@ -301,7 +304,7 @@ def unpackb(packed, **kwargs):
     with memoryview(packed) as view:
         _check_input_view(view)
         unpacker = Unpacker(None, max_buffer_size=view.nbytes, **kwargs)
-        unpacker._feed_view(view)
+        unpacker._append_input(view, view.nbytes, not view.c_contiguous)
         unpacker._stream = None
     try:
         value = unpacker._unpack()
