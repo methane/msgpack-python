@@ -118,7 +118,7 @@ def test_unpacker_read_bytes_negative(from_file, nbytes):
 
 
 @mark.skipif(
-    Unpacker.__module__ == "msgpack.fallback",
+    Unpacker.__module__ != "msgpack._cmsgpack",
     reason="specific to C extension reinit leak",
 )
 def test_unpacker_reinit_clears_partial_state():

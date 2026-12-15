@@ -202,7 +202,7 @@ def test_get_buffer():
 
 
 @pytest.mark.skipif(
-    Packer.__module__ == "msgpack.fallback",
+    Packer.__module__ != "msgpack._cmsgpack",
     reason="buf_size only allocates in the C extension",
 )
 def test_buf_size_is_converted_once():

@@ -16,3 +16,7 @@ msgpack/*.cpp
 /docs/_build
 .cache
 uv.lock
+
+/rust/target/
+
+msgpack/_rmsgpack*.pyd

@@ -10,6 +10,8 @@ __version__ = "1.2.4"
 
 if os.environ.get("MSGPACK_PUREPYTHON"):
     from .fallback import Packer, Unpacker, unpackb
+elif os.environ.get("MSGPACK_RUST") == "1":
+    from ._rust import Packer, Unpacker, unpackb
 else:
     try:
         from ._cmsgpack import Packer, Unpacker, unpackb
