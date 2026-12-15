@@ -59,6 +59,12 @@ containers. Only immutable input windows cross the language boundary;
 there is no retained reference into the streaming input buffer. The input
 window size is not an object-size threshold.
 
+The one-shot and streaming input APIs count buffer size in bytes, independent
+of shape. They accept C-contiguous one-byte buffers as flat bytes, copy
+strided inputs in C order, and reject Fortran-only contiguous views rather
+than silently reordering them. To select physical order for a Fortran view,
+pass `view.tobytes(order="A")` explicitly.
+
 For hooks and non-default decoding options, Rust scans to the end of the
 current object without invoking Python hooks. The Python API layer then
 decodes that complete object once. Hooks therefore run later than in the

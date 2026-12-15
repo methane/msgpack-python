@@ -87,6 +87,13 @@ def _not_reentrant(method):
     return guarded
 
 
+def _check_input_view(view):
+    if view.itemsize != 1:
+        raise BufferError("cannot unpack from multi-byte object")
+    if view.f_contiguous and not view.c_contiguous:
+        raise TypeError("cannot unpack a Fortran-contiguous buffer that is not C-contiguous")
+
+
 class Unpacker(_py.Unpacker):
     __doc__ = _py.Unpacker.__doc__
 
@@ -120,7 +127,24 @@ class Unpacker(_py.Unpacker):
         else:
             self._stream = None
 
-    feed = _not_reentrant(_py.Unpacker.feed)
+    @_not_reentrant
+    def feed(self, next_bytes):
+        assert self._feeding
+        with memoryview(next_bytes) as view:
+            _check_input_view(view)
+            self._feed_view(view)
+
+    def _feed_view(self, view):
+        if len(self._buffer) - self._buff_i + view.nbytes > self._max_buffer_size:
+            raise _py.BufferFull
+        if self._buf_checkpoint > 0:
+            del self._buffer[: self._buf_checkpoint]
+            self._buff_i -= self._buf_checkpoint
+            self._buf_checkpoint = 0
+        # extend reads a C-contiguous view as a flat byte buffer, regardless
+        # of its shape. Keep explicit C-order copying for strided input.
+        self._buffer.extend(view if view.c_contiguous else view.tobytes())
+
     unpack = _not_reentrant(_py.Unpacker.unpack)
     __next__ = next = _not_reentrant(_py.Unpacker.__next__)
     skip = _not_reentrant(_py.Unpacker.skip)
@@ -274,19 +298,11 @@ def unpackb(packed, **kwargs):
         result = unpack_builtin(packed)
         if result is not None:
             return result[0]
-    view = memoryview(packed)
-    try:
-        if view.itemsize != 1:
-            raise BufferError("cannot unpack from multi-byte object")
-        size = view.nbytes
-        # A multidimensional byte buffer's len() is its leading dimension.
-        # Normalize it before handing it to the stream feeder.
-        packed = view.tobytes() if view.ndim != 1 else view
-        unpacker = Unpacker(None, max_buffer_size=size, **kwargs)
-        unpacker.feed(packed)
+    with memoryview(packed) as view:
+        _check_input_view(view)
+        unpacker = Unpacker(None, max_buffer_size=view.nbytes, **kwargs)
+        unpacker._feed_view(view)
         unpacker._stream = None
-    finally:
-        view.release()
     try:
         value = unpacker._unpack()
     except _py.OutOfData:

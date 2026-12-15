@@ -1,11 +1,54 @@
 import io
 import random
+from array import array
 
 import pytest
 
-from msgpack import ExtraData, ExtType, OutOfData, Timestamp, fallback
+from msgpack import BufferFull, ExtraData, ExtType, OutOfData, Timestamp, fallback
 
 rust = pytest.importorskip("msgpack._rust")
+
+
+def test_unpack_buffer_multidimensional_and_strided():
+    wire = bytearray(b"\x93\x01\x02\x03")
+    with memoryview(wire).cast("B", shape=[2, 2]) as view:
+        assert len(view) == 2 and view.nbytes == 4
+        assert rust.unpackb(view) == [1, 2, 3]
+        stream = rust.Unpacker(max_buffer_size=4)
+        stream.feed(view)
+        assert stream.unpack() == [1, 2, 3]
+        with pytest.raises(BufferFull):
+            rust.Unpacker(max_buffer_size=3).feed(view)
+    wire.extend(b"!")
+
+    with memoryview(b"\x93!\x01!\x02!\x03!")[::2] as view:
+        assert rust.unpackb(view) == [1, 2, 3]
+        stream = rust.Unpacker()
+        stream.feed(view)
+        assert stream.unpack() == [1, 2, 3]
+
+
+def test_unpack_buffer_rejects_multibyte_items():
+    data = array("H", [1])
+    with pytest.raises(BufferError, match="multi-byte"):
+        rust.unpackb(data)
+    with pytest.raises(BufferError, match="multi-byte"):
+        rust.Unpacker().feed(data)
+    data.append(2)  # The failed calls released the temporary views.
+
+
+def test_unpack_buffer_rejects_fortran_only_layout():
+    np = pytest.importorskip("numpy")
+    data = np.array([[0x93, 2], [1, 3]], dtype="uint8", order="F")
+    with memoryview(data) as view:
+        assert view.f_contiguous and not view.c_contiguous
+        with pytest.raises(TypeError, match="not C-contiguous"):
+            rust.unpackb(view)
+        stream = rust.Unpacker()
+        with pytest.raises(TypeError, match="not C-contiguous"):
+            stream.feed(view)
+        stream.feed(view.tobytes(order="A"))
+        assert stream.unpack() == [1, 2, 3]
 
 
 def _pack(backend, value, **kwargs):
