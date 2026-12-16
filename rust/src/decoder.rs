@@ -680,7 +680,13 @@ impl Unpacker {
             {
                 Ok(Progress::More(need)) => {
                     if !self.refill(py, need)? {
-                        return Ok(None);
+                        // A successful skip also has no value, so report an
+                        // incomplete skip as an error without resetting state.
+                        return if op == Operation::Skip {
+                            Err(error(py, "OutOfData"))
+                        } else {
+                            Ok(None)
+                        };
                     }
                 }
                 Ok(Progress::Done(n, item)) => {

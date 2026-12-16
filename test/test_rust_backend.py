@@ -24,6 +24,30 @@ def test_feed_exact_bytes_limit_and_resume():
     assert stream.tell() == 5
 
 
+def test_skip_raises_out_of_data_and_resumes():
+    stream = rust.Unpacker()
+    with pytest.raises(OutOfData):
+        stream.skip()
+    stream.feed(b"\x92\x01")
+    with pytest.raises(OutOfData):
+        stream.skip()
+    stream.feed(b"\x02\x2a")
+    assert stream.skip() is None
+    assert stream.tell() == 3
+    assert stream.unpack() == 42
+    assert stream.tell() == 4
+    with pytest.raises(OutOfData):
+        stream.skip()
+
+
+def test_skip_file_eof():
+    stream = rust.Unpacker(io.BytesIO(b"\x2a"), read_size=1)
+    assert stream.skip() is None
+    assert stream.tell() == 1
+    with pytest.raises(OutOfData):
+        stream.skip()
+
+
 def test_feed_bytes_subclass_uses_buffer_size():
     class Payload(bytes):
         def __len__(self):
